@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>チャット</title>
+  <style>
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; font-family: system-ui, sans-serif; line-height: 1.5; }
+    input, button { font: inherit; }
+
+    #entry { max-width: 480px; margin: 0 auto; padding: 16px; }
+    #entry h1 { font-size: 20px; margin: 0 0 16px; }
+    #entry p { margin: 0 0 12px; }
+    #entry-error { color: #b00; }
+
+    #chat { max-width: 640px; height: 100dvh; margin: 0 auto; display: flex; flex-direction: column; }
+    #chat header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 12px; padding: 8px 12px; border-bottom: 1px solid #ccc; }
+    #rename-form { display: flex; gap: 4px; }
+    #rename { width: 10em; }
+    #status { color: #666; font-size: 12px; margin-left: auto; }
+
+    #messages { flex: 1; overflow-y: auto; list-style: none; margin: 0; padding: 8px 12px; }
+    #messages li { white-space: pre-wrap; overflow-wrap: anywhere; }
+    #messages .system { color: #666; }
+    #messages .read { padding: 0; border: 0; background: none; color: #666; font-size: 12px; text-decoration: underline; cursor: pointer; }
+    #messages .readers { margin: 0; padding-left: 1.5em; color: #666; font-size: 12px; }
+
+    #form { display: flex; gap: 8px; padding: 8px 12px; border-top: 1px solid #ccc; }
+    #text { flex: 1; min-width: 0; }
+  </style>
+</head>
+<body>
+  <!-- 入室画面 -->
+  <form id="entry">
+    <h1>チャット</h1>
+    <p>
+      <label for="name">名前（10文字まで）</label><br>
+      <input id="name" maxlength="10" autocomplete="off" required>
+    </p>
+    <p>
+      <label for="room-name">部屋名（空欄ならフリールーム）</label><br>
+      <input id="room-name" maxlength="20" autocomplete="off">
+    </p>
+    <p id="entry-error" hidden></p>
+    <button type="submit">入室</button>
+  </form>
+
+  <!-- チャット画面 -->
+  <div id="chat" hidden>
+    <header>
+      <span id="room-label"></span>
+      <form id="rename-form">
+        <input id="rename" maxlength="10" autocomplete="off" required>
+        <button type="submit">名前変更</button>
+      </form>
+      <span id="status"></span>
+      <button id="leave" type="button">退室</button>
+    </header>
+    <ul id="messages"></ul>
+    <form id="form">
+      <input id="text" maxlength="500" autocomplete="off" required>
+      <button type="submit">送信</button>
+    </form>
+  </div>
+
+  <!-- クライアントはサーバーが配信する /socket.io/socket.io.js を読み込む（CDN 不要） -->
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const NAME_KEY = 'chat-name'; // 表示名をブラウザに保存するキー
+    const USER_ID_KEY = 'chat-user-id'; // 既読を数えるための識別子（タブごとに別）
+
+    const entryForm = $('entry');
+    const entryError = $('entry-error');
+    const nameInput = $('name');
+    const roomNameInput = $('room-name');
+    const chat = $('chat');
+    const roomLabel = $('room-label');
+    const statusEl = $('status');
+    const messages = $('messages');
+    const form = $('form');
+    const textInput = $('text');
+    const renameForm = $('rename-form');
+    const renameInput = $('rename');
+
+    let socket = null;
+    let me = null; // 入室時の情報 { name, room, userId }
+    const entries = new Map(); // メッセージ id -> { button, list }
+    const unread = []; // 画面が隠れている間に届いたメッセージ
+
+    // 表示名は localStorage、識別子は sessionStorage に保存する（保存できない環境では諦める）
+    function loadName() {
+      try { return localStorage.getItem(NAME_KEY) || ''; } catch { return ''; }
+    }
+    function saveName(name) {
+      try { localStorage.setItem(NAME_KEY, name); } catch {}
+    }
+    function loadUserId() {
+      const newId = () => Math.random().toString(36).slice(2) + Date.now().toString(36);
+      try {
+        let id = sessionStorage.getItem(USER_ID_KEY);
+        if (!id) sessionStorage.setItem(USER_ID_KEY, (id = newId()));
+        return id;
+      } catch {
+        return newId(); // 保存できない環境では読み込みのたびに新しい識別子になる
+      }
+    }
+
+    function addLine(text, className) {
+      const li = document.createElement('li');
+      if (className) li.className = className;
+      li.textContent = text; // HTML として解釈させない（XSS 対策）
+      messages.append(li);
+      messages.scrollTop = messages.scrollHeight;
+    }
+
+    // 既読の人数と、押したときに出る既読名单を更新する
+    function showReaders(id, readers) {
+      const els = entries.get(id);
+      if (!els) return;
+
+      els.button.textContent = `既読${readers.length}`;
+      els.button.hidden = readers.length === 0;
+      els.list.replaceChildren(
+        ...readers.map((reader) => {
+          const li = document.createElement('li');
+          // 名前を変えた人は「前の名前 → 現在の名前」と表示する
+          li.textContent = reader.previousName ? `${reader.previousName} → ${reader.name}` : reader.name;
+          return li;
+        })
+      );
+    }
+
+    // 画面が見えているときに届いたメッセージだけ既読にする
+    function markRead(id) {
+      if (document.visibilityState === 'visible') {
+        socket.emit('read', id);
+      } else {
+        unread.push(id);
+      }
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        unread.splice(0).forEach((id) => socket.emit('read', id));
+      }
+    });
+
+    function addMessage(msg) {
+      const li = document.createElement('li');
+
+      const line = document.createElement('div');
+      const time = new Date(msg.time).toLocaleTimeString('ja-JP', {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      line.textContent = `${time} ${msg.name}: ${msg.text}`;
+
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'read';
+      button.hidden = true;
+
+      const list = document.createElement('ul');
+      list.className = 'readers';
+      list.hidden = true;
+
+      button.addEventListener('click', () => {
+        list.hidden = !list.hidden;
+      });
+
+      li.append(line, button, list);
+      messages.append(li);
+      messages.scrollTop = messages.scrollHeight;
+
+      entries.set(msg.id, { button, list });
+      showReaders(msg.id, msg.readers);
+      markRead(msg.id);
+    }
+
+    // ---- 入室 ----
+    entryForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+
+      // サーバーが動かず Socket.io を読み込めていない場合
+      if (typeof io !== 'function') {
+        entryError.textContent = 'Socket.io を読み込めていません。サーバーが動いていない可能性があります。';
+        entryError.hidden = false;
+        return;
+      }
+
+      const name = nameInput.value.trim().slice(0, 10) || '名無し';
+      const room = roomNameInput.value.trim(); // 空欄ならフリールーム
+
+      saveName(name);
+      me = { name, room, userId: loadUserId() };
+
+      entryForm.hidden = true;
+      chat.hidden = false;
+      roomLabel.textContent = room ? `部屋: ${room}` : 'フリールーム';
+      renameInput.value = name;
+      textInput.focus();
+
+      // websocket を優先し、だめなければ polling にフォールバックする
+      socket = io({ transports: ['websocket', 'polling'] });
+
+      socket.on('connect', () => {
+        statusEl.textContent = '接続済み';
+        socket.emit('join', me); // 再接続時にも呼ばれて再入室する
+      });
+      socket.on('disconnect', () => {
+        statusEl.textContent = '再接続中…';
+      });
+      socket.on('connect_error', (err) => {
+        statusEl.textContent = `接続エラー: ${err.message}`;
+      });
+      socket.on('users', (count) => {
+        statusEl.textContent = `${count} 人在室中`;
+      });
+
+      socket.on('history', (list) => list.forEach(addMessage));
+      socket.on('chat', addMessage);
+      socket.on('read', ({ id, readers }) => showReaders(id, readers));
+      socket.on('system', (text) => addLine(`-- ${text} --`, 'system'));
+    });
+
+    // ---- 名前変更 ----
+    renameForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const name = renameInput.value.trim().slice(0, 10) || '名無し';
+      renameInput.value = name;
+      me.name = name;
+      saveName(name);
+      socket.emit('rename', name);
+    });
+
+    // ---- 送信 ----
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const text = textInput.value.trim();
+      if (!text || !socket) return;
+      socket.emit('chat', text);
+      textInput.value = '';
+      textInput.focus();
+    });
+
+    // ---- 退室（入室画面に戻り、部屋を選び直せる） ----
+    $('leave').addEventListener('click', () => location.reload());
+
+    nameInput.value = loadName();
+  </script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a645af6948b8c1d6',t:'MTc5NjMzMzU1OQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a645af6948b8c1d6',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092" integrity="sha512-UKNk8GbxkABxKcXYuLkO16EleLGUkcvJWtpSNmExE0Too3ZaFAxTscNWEc1OdAv5/BikHawapSCaiD2XCmp+Bw==" data-cf-beacon='{"version":"2024.11.0","token":"1954b47c125f43f8b4338b3c4f804e4f","spa":2}' crossorigin="anonymous"></script>
+</body>
+</html>

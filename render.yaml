@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: render-socketio-chat
+    runtime: node
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /healthz
