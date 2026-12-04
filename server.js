@@ -1,5 +1,6 @@
 'use strict';
 
+const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const express = require('express');
@@ -18,6 +19,16 @@ const PORT = process.env.PORT || 3000;
 app.set('trust proxy', 1);
 
 app.use(express.static(path.join(__dirname, 'public')));
+
+// トップページは public/index.html。無ければリポジトリ直下の index.html を使う
+const INDEX = ['public/index.html', 'index.html']
+  .map((file) => path.join(__dirname, file))
+  .find((file) => fs.existsSync(file));
+
+app.get('/', (_req, res) => {
+  if (INDEX) res.sendFile(INDEX);
+  else res.sendStatus(404);
+});
 
 // ヘルスチェック用
 app.get('/healthz', (_req, res) => res.send('ok'));
